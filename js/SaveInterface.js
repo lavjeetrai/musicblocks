@@ -12,10 +12,11 @@
 /*
    globals
 
-   TITLESTRING, GUIDEURL, docById, docByClass, doSVG,
+   TITLESTRING, GUIDEURL, docById, doSVG, makeKeyboardAccessible,
    fileExt, ABCHEADER, LILYPONDHEADER, platform, saveAbcOutput,
    saveLilypondOutput, escapeLilypondString, saveMxmlOutput, getMidiInstrument, getMidiDrum,
-   Midi, activity, normalizeNoteAccidentals
+   Midi, activity, normalizeNoteAccidentals, debugLog, MIDI_MAJOR_KEY_SHARPS,
+   MIDI_MODE_SHARPS, MIDI_MINOR_MODES
  */
 
 /**
@@ -42,6 +43,208 @@ function _lazyRequire(modules, callback) {
         require(Array.isArray(modules) ? modules : [modules], callback);
     } else {
         callback();
+    }
+}
+
+/**
+ * A Music Blocks key as a MIDI key signature.
+ * @param {string} key - e.g. "F major" or "B♭ minor"
+ * @returns {{sharps: number, minor: boolean}|null} sharps counts flats as negative; null for a
+ *     mode with no key signature, or one that needs more than seven sharps or flats.
+ */
+const keySignatureForMidi = key => {
+    const match = /^\s*(\S+)\s+(.+?)\s*$/.exec(String(key ?? ""));
+    if (!match) return null;
+    const tonic = match[1].replace(/♯/g, "#").replace(/♭/g, "b");
+    const major = MIDI_MAJOR_KEY_SHARPS.get(tonic.charAt(0).toUpperCase() + tonic.slice(1));
+    const mode = match[2].toLowerCase();
+    const offset = MIDI_MODE_SHARPS.get(mode);
+    if (major === undefined || offset === undefined) return null;
+    const sharps = major + offset;
+    if (sharps < -7 || sharps > 7) return null;
+    return { sharps, minor: MIDI_MINOR_MODES.has(mode) };
+};
+
+/**
+ * Writes key signature events into the first track of a MIDI file. The bundled MIDI library
+ * writes a key signature's sharps as its index in a list of key names plus seven, which readers
+ * take for a different key, so key signatures are added to its output instead.
+ * @param {Uint8Array} bytes - a MIDI file written by Midi.toArray(), whose first track holds
+ *     only meta events
+ * @param {Array<{ticks: number, sharps: number, minor: boolean}>} keySignatures
+ * @returns {Uint8Array} the file with the key signatures, or unchanged if its first track is
+ *     not as expected
+ */
+const addMidiKeySignatures = (bytes, keySignatures) => {
+    if (keySignatures.length === 0) return bytes;
+
+    const readUint32 = pos =>
+        ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>>
+        0;
+    const readVarLen = pos => {
+        let value = 0;
+        let byte;
+        do {
+            byte = bytes[pos++];
+            value = value * 128 + (byte & 0x7f);
+        } while (byte & 0x80);
+        return [value, pos];
+    };
+    const writeVarLen = value => {
+        const out = [value & 0x7f];
+        while ((value = Math.floor(value / 128)) > 0) out.unshift((value & 0x7f) | 0x80);
+        return out;
+    };
+
+    const trackStart = 8 + readUint32(4);
+    if (String.fromCharCode(...bytes.subarray(trackStart, trackStart + 4)) !== "MTrk") {
+        return bytes;
+    }
+    const dataStart = trackStart + 8;
+    const dataEnd = dataStart + readUint32(trackStart + 4);
+
+    const events = [];
+    let ticks = 0;
+    let pos = dataStart;
+    while (pos < dataEnd) {
+        let delta;
+        [delta, pos] = readVarLen(pos);
+        ticks += delta;
+        if (bytes[pos] !== 0xff) return bytes;
+        const start = pos;
+        let length;
+        [length, pos] = readVarLen(pos + 2);
+        pos += length;
+        // End of track: written again after the last event.
+        if (bytes[start + 1] === 0x2f) continue;
+        events.push({ ticks, data: Array.from(bytes.subarray(start, pos)) });
+    }
+
+    keySignatures.forEach(({ ticks, sharps, minor }) => {
+        events.push({ ticks, data: [0xff, 0x59, 0x02, sharps & 0xff, minor ? 1 : 0] });
+    });
+    // A stable sort keeps events at the same tick in the order they were written.
+    events.sort((a, b) => a.ticks - b.ticks);
+
+    const data = [];
+    let lastTicks = 0;
+    events.forEach(event => {
+        data.push(...writeVarLen(event.ticks - lastTicks), ...event.data);
+        lastTicks = event.ticks;
+    });
+    data.push(0, 0xff, 0x2f, 0);
+
+    const result = new Uint8Array(bytes.length - (dataEnd - dataStart) + data.length);
+    result.set(bytes.subarray(0, trackStart + 4));
+    result.set(
+        [
+            data.length >>> 24,
+            (data.length >>> 16) & 0xff,
+            (data.length >>> 8) & 0xff,
+            data.length & 0xff
+        ],
+        trackStart + 4
+    );
+    result.set(data, dataStart);
+    result.set(bytes.subarray(dataEnd), dataStart + data.length);
+    return result;
+};
+
+/**
+ * Restore previously recorded notation from the recording buffer.
+ *
+ * @param {object} activity - The activity object.
+ * @returns {void}
+ */
+function restoreRecordedNotation(activity) {
+    if (!activity || !activity.logo || !activity.logo.recordingBuffer) {
+        return;
+    }
+    const { recordingBuffer } = activity.logo;
+    activity.logo.notationOutput = recordingBuffer.notationOutput;
+    activity.logo.notationNotes = recordingBuffer.notationNotes;
+
+    if (!activity.logo.notation) {
+        activity.logo.notation = {
+            notationStaging: {},
+            notationDrumStaging: {}
+        };
+    }
+    if (!activity.logo.notation.notationStaging) {
+        activity.logo.notation.notationStaging = {};
+    }
+    if (!activity.logo.notation.notationDrumStaging) {
+        activity.logo.notation.notationDrumStaging = {};
+    }
+
+    const turtleCount =
+        activity.turtles && typeof activity.turtles.getTurtleCount === "function"
+            ? activity.turtles.getTurtleCount()
+            : 0;
+
+    for (let t = 0; t < turtleCount; t++) {
+        if (
+            recordingBuffer.notationStaging &&
+            Object.prototype.hasOwnProperty.call(recordingBuffer.notationStaging, t) &&
+            recordingBuffer.notationStaging[t]
+        ) {
+            activity.logo.notation.notationStaging[t] = recordingBuffer.notationStaging[t];
+        }
+        if (
+            recordingBuffer.notationDrumStaging &&
+            Object.prototype.hasOwnProperty.call(recordingBuffer.notationDrumStaging, t) &&
+            recordingBuffer.notationDrumStaging[t]
+        ) {
+            activity.logo.notation.notationDrumStaging[t] = recordingBuffer.notationDrumStaging[t];
+        }
+    }
+}
+
+/**
+ * Prepare a fresh notation run by resetting notes, staging arrays, and clearing painters.
+ *
+ * @param {object} activity - The activity object.
+ * @returns {void}
+ */
+function prepareFreshNotation(activity) {
+    if (!activity) {
+        return;
+    }
+    if (activity.logo) {
+        activity.logo.notationNotes = {};
+        if (!activity.logo.notation) {
+            activity.logo.notation = {
+                notationStaging: {},
+                notationDrumStaging: {}
+            };
+        }
+        if (!activity.logo.notation.notationStaging) {
+            activity.logo.notation.notationStaging = {};
+        }
+        if (!activity.logo.notation.notationDrumStaging) {
+            activity.logo.notation.notationDrumStaging = {};
+        }
+    }
+
+    const turtleCount =
+        activity.turtles && typeof activity.turtles.getTurtleCount === "function"
+            ? activity.turtles.getTurtleCount()
+            : 0;
+
+    for (let t = 0; t < turtleCount; t++) {
+        if (activity.logo && activity.logo.notation) {
+            activity.logo.notation.notationStaging[t] = [];
+            activity.logo.notation.notationDrumStaging[t] = [];
+        }
+        if (
+            activity.turtles &&
+            typeof activity.turtles.getTurtle === "function" &&
+            activity.turtles.getTurtle(t) &&
+            activity.turtles.getTurtle(t).painter &&
+            typeof activity.turtles.getTurtle(t).painter.doClear === "function"
+        ) {
+            activity.turtles.getTurtle(t).painter.doClear(true, true, true);
+        }
     }
 }
 
@@ -213,9 +416,10 @@ class SaveInterface {
      * @param {string} extension - The file extension (including the dot).
      * @param {string} dataurl - The base64 data url of the file.
      * @param {string} defaultfilename - The default filename to be used.
+     * @param {Function} [onSuccess] - Called after the user confirms the download.
      * @returns {void}
      */
-    download(extension, dataurl, defaultfilename) {
+    download(extension, dataurl, defaultfilename, onSuccess = null) {
         let message = _("Enter a filename to save your project:");
         let filename = null;
         //const self = this;
@@ -242,6 +446,9 @@ class SaveInterface {
                 message = _("File saved! Check Downloads.");
             }
             this.showToast(message);
+            if (typeof onSuccess === "function") {
+                onSuccess();
+            }
         };
 
         if (defaultfilename === undefined || defaultfilename === null) {
@@ -419,7 +626,11 @@ class SaveInterface {
         // Suppress music and turtle output when generating
         activity.logo.runningMIDI = true;
         activity.logo.runLogoCommands();
-        document.body.style.cursor = "wait";
+        if (activity.logo.runningMIDI) {
+            document.body.style.cursor = "wait";
+        } else {
+            document.body.style.cursor = "default";
+        }
     }
 
     /**
@@ -456,6 +667,15 @@ class SaveInterface {
             return isFinite(duration) && duration > 0 ? duration : null;
         };
 
+        // A note's velocity from the volume (0 to 100) it plays at, or the fallback when no
+        // volume was recorded. A velocity of 0 would end the note, so a silent note gets the
+        // lowest velocity. The MIDI library writes Math.floor(velocity * 127), hence the + 0.5.
+        const noteVelocity = (volume, fallback) => {
+            if (typeof volume !== "number" || !isFinite(volume)) return fallback;
+            const velocity = Math.round((Math.min(Math.max(volume, 0), 100) * 127) / 100);
+            return (Math.max(velocity, 1) + 0.5) / 127;
+        };
+
         // A MIDI time signature's note value is a power of two.
         const isMidiMeter = meter =>
             Array.isArray(meter) &&
@@ -466,17 +686,24 @@ class SaveInterface {
             meter[1] > 0 &&
             (meter[1] & (meter[1] - 1)) === 0;
 
+        // Calls back with each note that is written and the second it starts at.
+        const forEachWrittenNote = (notes, callback) => {
+            let time = 0;
+            notes.forEach(noteData => {
+                const duration = noteSeconds(noteData);
+                if (duration === null) return;
+                callback(noteData, time);
+                time += duration;
+            });
+        };
+
         // Without a tempo and a time signature a MIDI file is read at 120 bpm in 4/4, so
         // notes played at any other tempo fall off the beat grid. A MIDI file has one tempo
         // map and one set of time signatures for all its tracks: take them from the first
         // track. Notes are placed by the time they play, so every track keeps its timing.
         const writeTempoAndMeter = (header, notes) => {
-            let time = 0;
             let lastMeter = null;
-            notes.forEach(noteData => {
-                const duration = noteSeconds(noteData);
-                if (duration === null) return;
-
+            forEachWrittenNote(notes, (noteData, time) => {
                 const bpm = noteBpm(noteData);
                 const tempos = header.tempos;
                 if (tempos.length === 0 || tempos[tempos.length - 1].bpm !== bpm) {
@@ -496,10 +723,29 @@ class SaveInterface {
                     header.update();
                     lastMeter = meter;
                 }
-
-                time += duration;
             });
         };
+
+        // A MIDI file also has one set of key signatures. Drums have no key, so take them from
+        // the first track that plays pitches, for addMidiKeySignatures() to write into the file.
+        const keySignaturesOf = (header, notes) => {
+            const keySignatures = [];
+            forEachWrittenNote(notes, (noteData, time) => {
+                const key = keySignatureForMidi(noteData.key);
+                const lastKey = keySignatures[keySignatures.length - 1];
+                if (
+                    key !== null &&
+                    (lastKey === undefined ||
+                        key.sharps !== lastKey.sharps ||
+                        key.minor !== lastKey.minor)
+                ) {
+                    keySignatures.push({ ticks: header.secondsToTicks(time), ...key });
+                }
+            });
+            return keySignatures;
+        };
+
+        const hasPitch = noteData => noteData.note.some(pitch => !pitch.includes("R"));
 
         const generateMidi = data => {
             const midi = new Midi();
@@ -517,11 +763,33 @@ class SaveInterface {
                 writeTempoAndMeter(midi.header, firstTrack);
             }
 
+            const firstPitchedTrack = Object.values(data).find(notes =>
+                notes.some(noteData => noteSeconds(noteData) !== null && hasPitch(noteData))
+            );
+            const keySignatures = firstPitchedTrack
+                ? keySignaturesOf(midi.header, firstPitchedTrack)
+                : [];
+
+            // A MIDI channel plays one instrument at a time, whichever track set it last, so
+            // each instrument in the file gets its own channel. Channel 9 is for drums; past
+            // 15 instruments the other channels are shared.
+            const melodicChannels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15];
+            const programChannels = new Map();
+            const channelFor = program => {
+                if (!programChannels.has(program)) {
+                    const next = programChannels.size % melodicChannels.length;
+                    programChannels.set(program, melodicChannels[next]);
+                }
+                return programChannels.get(program);
+            };
+
             Object.entries(data).forEach(([blockIndex, notes]) => {
                 const mainTrack = midi.addTrack();
                 mainTrack.name = `Track ${parseInt(blockIndex, 10) + 1}`;
 
-                const trackMap = new Map();
+                // Kept apart, so an instrument named like a drum gets its own track.
+                const drumTracks = new Map();
+                const instrumentTracks = new Map();
                 let globalTime = 0;
 
                 notes.forEach(noteData => {
@@ -529,17 +797,19 @@ class SaveInterface {
                     if (duration === null) return;
                     const instrument = noteData.instrument || "default";
 
-                    if (noteData.drum) {
-                        const drum = noteData.drum || false;
-                        if (!trackMap.has(drum)) {
+                    const drums = Array.isArray(noteData.drum)
+                        ? noteData.drum
+                        : noteData.drum
+                          ? [noteData.drum]
+                          : [];
+                    for (const drum of drums) {
+                        if (!drumTracks.has(drum)) {
                             const drumTrack = midi.addTrack();
                             drumTrack.name = `Track ${parseInt(blockIndex, 10) + 1} - ${drum}`;
                             drumTrack.channel = 9; // Drums must be on Channel 10
-                            trackMap.set(drum, drumTrack);
+                            drumTracks.set(drum, drumTrack);
                         }
-
-                        const drumTrack = trackMap.get(drum);
-
+                        const drumTrack = drumTracks.get(drum);
                         const midiNumber =
                             Object.prototype.hasOwnProperty.call(drumMIDI, drum) && drumMIDI[drum]
                                 ? drumMIDI[drum]
@@ -548,10 +818,14 @@ class SaveInterface {
                             midi: midiNumber,
                             time: globalTime,
                             duration: duration,
-                            velocity: 0.9
+                            velocity: noteVelocity(noteData.volume?.drums?.[drum], 0.9)
                         });
-                    } else {
-                        if (!trackMap.has(instrument)) {
+                    }
+
+                    // A note can play pitches together with drums: write those as well.
+                    const pitches = noteData.note.filter(pitch => !pitch.includes("R"));
+                    if (drums.length === 0 || pitches.length > 0) {
+                        if (!instrumentTracks.has(instrument)) {
                             const instrumentTrack = midi.addTrack();
                             instrumentTrack.name = `Track ${
                                 parseInt(blockIndex, 10) + 1
@@ -560,29 +834,108 @@ class SaveInterface {
                                 Object.prototype.hasOwnProperty.call(instrumentMIDI, instrument)
                                     ? instrumentMIDI[instrument]
                                     : instrumentMIDI["default"];
-                            trackMap.set(instrument, instrumentTrack);
+                            instrumentTrack.channel = channelFor(instrumentTrack.instrument.number);
+                            instrumentTracks.set(instrument, instrumentTrack);
                         }
 
-                        const instrumentTrack = trackMap.get(instrument);
+                        const instrumentTrack = instrumentTracks.get(instrument);
 
-                        noteData.note.forEach(pitch => {
-                            if (!pitch.includes("R")) {
+                        pitches.forEach(pitch => {
+                            let noteName = normalizeNoteAccidentals(pitch);
+                            if (noteName.includes("##")) {
+                                noteName = noteName.replace(/##/g, "x");
+                            }
+                            try {
                                 instrumentTrack.addNote({
-                                    name: normalizeNoteAccidentals(pitch),
+                                    name: noteName,
                                     time: globalTime,
                                     duration: duration,
-                                    velocity: 0.8
+                                    velocity: noteVelocity(noteData.volume?.note, 0.8)
                                 });
+                            } catch (e) {
+                                try {
+                                    if (typeof parseNoteString === "function") {
+                                        const parsed = parseNoteString(pitch);
+                                        if (parsed && parsed[0]) {
+                                            const clean =
+                                                typeof normalizeNoteAccidentals === "function"
+                                                    ? normalizeNoteAccidentals(parsed[0])
+                                                    : String(parsed[0]);
+                                            const letter = clean.charAt(0).toUpperCase();
+                                            const naturalSteps = {
+                                                C: 0,
+                                                D: 2,
+                                                E: 4,
+                                                F: 5,
+                                                G: 7,
+                                                A: 9,
+                                                B: 11
+                                            };
+                                            if (naturalSteps[letter] !== undefined) {
+                                                let semitones = naturalSteps[letter];
+                                                for (const char of clean.slice(1)) {
+                                                    if (char === "#" || char === "♯")
+                                                        semitones += 1;
+                                                    else if (char === "b" || char === "♭")
+                                                        semitones -= 1;
+                                                    else if (char === "x" || char === "𝄪")
+                                                        semitones += 2;
+                                                    else if (char === "𝄫") semitones -= 2;
+                                                }
+                                                const oct =
+                                                    typeof parsed[1] === "number" &&
+                                                    !isNaN(parsed[1])
+                                                        ? parsed[1]
+                                                        : 4;
+                                                const midiNumber = (oct + 1) * 12 + semitones;
+                                                const noteNames = [
+                                                    "C",
+                                                    "C#",
+                                                    "D",
+                                                    "Eb",
+                                                    "E",
+                                                    "F",
+                                                    "F#",
+                                                    "G",
+                                                    "Ab",
+                                                    "A",
+                                                    "Bb",
+                                                    "B"
+                                                ];
+                                                const fallbackName =
+                                                    noteNames[((midiNumber % 12) + 12) % 12] +
+                                                    (Math.floor(midiNumber / 12) - 1);
+                                                instrumentTrack.addNote({
+                                                    name: fallbackName,
+                                                    time: globalTime,
+                                                    duration: duration,
+                                                    velocity: noteVelocity(
+                                                        noteData.volume?.note,
+                                                        0.8
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                } catch (fallbackErr) {
+                                    // Ignore fallback error
+                                }
                             }
                         });
                     }
                     globalTime += duration;
                 });
                 globalTime = 0;
+
+                // The empty track still writes a program change: give it the one its first
+                // instrument part writes, or the drum channel's, so it changes no instrument.
+                const firstPart = instrumentTracks.values().next().value;
+                mainTrack.channel = firstPart ? firstPart.channel : 9;
+                mainTrack.instrument.number = firstPart ? firstPart.instrument.number : 0;
             });
 
             // Generate the MIDI file and trigger download.
-            const midiData = midi.toArray();
+            const midiData = addMidiKeySignatures(midi.toArray(), keySignatures);
             const blob = new Blob([midiData], { type: "audio/midi" });
             const url = URL.createObjectURL(blob);
             this.activity.save.download("midi", url, null);
@@ -677,10 +1030,57 @@ class SaveInterface {
     saveWAV(activity) {
         document.body.style.cursor = "wait";
         activity.logo.recording = true;
-        activity.logo.synth.setupRecorder();
-        activity.logo.synth.recorder.start();
-        activity.logo.runLogoCommands();
-        activity.textMsg(_("Your recording is in progress."));
+        try {
+            activity.logo.synth.setupRecorder();
+            activity.logo.synth.recorder.start();
+            activity.logo.runLogoCommands();
+            if (activity.logo.recording) {
+                activity.textMsg(_("Your recording is in progress."));
+            }
+        } catch (e) {
+            document.body.style.cursor = "default";
+            activity.logo.recording = false;
+            try {
+                activity.logo.synth.abortRecorder();
+            } catch (abortErr) {
+                if (typeof debugLog === "function") {
+                    debugLog("Could not abort recorder after start failure:", abortErr);
+                }
+            }
+            activity.errorMsg(`${_("Failed to generate audio.")} ${e.message}`);
+        }
+    }
+
+    /**
+     * Restore previously recorded notation from the recording buffer.
+     *
+     * Copies recorded notation output, notes, and per-turtle note and drum staging
+     * arrays from the recording buffer into the logo notation state.
+     *
+     * @param {object} [activity=this.activity] - The activity object.
+     * @returns {void}
+     * @memberof SaveInterface
+     * @method
+     * @instance
+     */
+    restoreRecordedNotation(activity = this.activity) {
+        restoreRecordedNotation(activity);
+    }
+
+    /**
+     * Prepare a fresh notation run.
+     *
+     * Resets notation notes, initializes empty note and drum staging arrays
+     * for every turtle, and clears each turtle's painter canvas.
+     *
+     * @param {object} [activity=this.activity] - The activity object.
+     * @returns {void}
+     * @memberof SaveInterface
+     * @method
+     * @instance
+     */
+    prepareFreshNotation(activity = this.activity) {
+        prepareFreshNotation(activity);
     }
 
     /**
@@ -699,34 +1099,11 @@ class SaveInterface {
 
         // Lazy-load abc module before using ABCHEADER
 
-        _lazyRequire(["activity/abc"], function () {
+        _lazyRequire(["activity/abc"], () => {
             // Check if we have buffered notation data (Issue #2330)
             if (activity.logo.recordingBuffer.hasData) {
                 // Use buffered data - restore it temporarily
-                activity.logo.notationOutput = activity.logo.recordingBuffer.notationOutput;
-                activity.logo.notationNotes = activity.logo.recordingBuffer.notationNotes;
-                for (let t = 0; t < activity.turtles.getTurtleCount(); t++) {
-                    if (
-                        Object.prototype.hasOwnProperty.call(
-                            activity.logo.recordingBuffer.notationStaging,
-                            t
-                        ) &&
-                        activity.logo.recordingBuffer.notationStaging[t]
-                    ) {
-                        activity.logo.notation.notationStaging[t] =
-                            activity.logo.recordingBuffer.notationStaging[t];
-                    }
-                    if (
-                        Object.prototype.hasOwnProperty.call(
-                            activity.logo.recordingBuffer.notationDrumStaging,
-                            t
-                        ) &&
-                        activity.logo.recordingBuffer.notationDrumStaging[t]
-                    ) {
-                        activity.logo.notation.notationDrumStaging[t] =
-                            activity.logo.recordingBuffer.notationDrumStaging[t];
-                    }
-                }
+                this.restoreRecordedNotation(activity);
 
                 // Save immediately
                 setTimeout(() => {
@@ -744,12 +1121,7 @@ class SaveInterface {
                 //Suppress music and turtle output when generating Abc output.
                 activity.logo.runningAbc = true;
                 activity.logo.notationOutput = ABCHEADER;
-                activity.logo.notationNotes = {};
-                for (let t = 0; t < activity.turtles.getTurtleCount(); t++) {
-                    activity.logo.notation.notationStaging[t] = [];
-                    activity.logo.notation.notationDrumStaging[t] = [];
-                    activity.turtles.getTurtle(t).painter.doClear(true, true, true);
-                }
+                this.prepareFreshNotation(activity);
                 activity.logo.runLogoCommands();
             }
         });
@@ -772,7 +1144,23 @@ class SaveInterface {
         _lazyRequire(["activity/abc"], () => {
             try {
                 const abc = encodeURIComponent(saveAbcOutput(this.activity));
-                this.activity.save.download("abc", "data:text;utf8," + abc, filename || null);
+                if (this.activity.logo?.abcExportWarnings?.length > 0) {
+                    this.activity.save.download(
+                        "abc",
+                        "data:text;utf8," + abc,
+                        filename || null,
+                        () => {
+                            this.activity.textMsg(
+                                _(
+                                    "ABC export rounded one or more Hertz pitches to the nearest note."
+                                ),
+                                5000
+                            );
+                        }
+                    );
+                } else {
+                    this.activity.save.download("abc", "data:text;utf8," + abc, filename || null);
+                }
             } catch (e) {
                 console.error("Error in ABC output generation: ", e);
                 this.activity.errorMsg(`${_("Error generating ABC output.")} ${e.message}`);
@@ -804,30 +1192,7 @@ class SaveInterface {
         // If so, use it directly; otherwise run the program
         if (activity.logo.recordingBuffer.hasData) {
             // Load buffered data
-            activity.logo.notationOutput = activity.logo.recordingBuffer.notationOutput;
-            activity.logo.notationNotes = activity.logo.recordingBuffer.notationNotes;
-            for (let t = 0; t < activity.turtles.getTurtleCount(); t++) {
-                if (
-                    Object.prototype.hasOwnProperty.call(
-                        activity.logo.recordingBuffer.notationStaging,
-                        t
-                    ) &&
-                    activity.logo.recordingBuffer.notationStaging[t]
-                ) {
-                    activity.logo.notation.notationStaging[t] =
-                        activity.logo.recordingBuffer.notationStaging[t];
-                }
-                if (
-                    Object.prototype.hasOwnProperty.call(
-                        activity.logo.recordingBuffer.notationDrumStaging,
-                        t
-                    ) &&
-                    activity.logo.recordingBuffer.notationDrumStaging[t]
-                ) {
-                    activity.logo.notation.notationDrumStaging[t] =
-                        activity.logo.recordingBuffer.notationDrumStaging[t];
-                }
-            }
+            this.restoreRecordedNotation(activity);
         }
 
         const lyext = "ly";
@@ -881,10 +1246,25 @@ class SaveInterface {
         // } else {
         //     docById('submitPDF').disabled = true;
         // }
-        docByClass("close")[0].onclick = () => {
+
+        // Look the close control up inside the dialog: the first element with the
+        // class "close" on the page can be an open widget window's close button.
+        const modal = docById("lilypondModal");
+        const closeLilypond = () => {
             activity.logo.runningLilypond = false;
-            docById("lilypondModal").style.display = "none";
+            modal.style.display = "none";
         };
+        const closeControl = modal.querySelector(".close");
+        closeControl.onclick = closeLilypond;
+        // Enter and Space click it. The helper also stops the key reaching the
+        // document, where it would start the project once the dialog is hidden.
+        makeKeyboardAccessible(closeControl, _("Close"));
+        modal.onkeydown = event => {
+            if (event.key === "Escape" && modal.style.display === "block") {
+                closeLilypond();
+            }
+        };
+        docById("fileName").focus();
     }
     /**
      * Save Lilypond file with optional PDF conversion.
@@ -988,12 +1368,7 @@ class SaveInterface {
                     this.notationConvert = "";
                 }
                 this.activity.logo.notationOutput = lyheader;
-                this.activity.logo.notationNotes = {};
-                for (let t = 0; t < this.activity.turtles.getTurtleCount(); t++) {
-                    this.activity.logo.notation.notationStaging[t] = [];
-                    this.activity.logo.notation.notationDrumStaging[t] = [];
-                    this.activity.turtles.getTurtle(t).painter.doClear(true, true, true);
-                }
+                this.prepareFreshNotation(this.activity);
                 document.body.style.cursor = "wait";
                 this.activity.logo.runLogoCommands();
 
@@ -1173,12 +1548,7 @@ class SaveInterface {
 
     saveMxml(filename) {
         this.activity.logo.runningMxml = true;
-        for (let t = 0; t < this.activity.turtles.getTurtleCount(); t++) {
-            this.activity.logo.notation.notationStaging[t] = [];
-            this.activity.logo.notation.notationDrumStaging[t] = [];
-            this.activity.turtles.getTurtle(t).painter.doClear(true, true, true);
-        }
-
+        this.prepareFreshNotation(this.activity);
         this.activity.logo.runLogoCommands();
     }
 
@@ -1198,13 +1568,32 @@ class SaveInterface {
         // Lazy-load mxml module before using saveMxmlOutput
 
         _lazyRequire(["activity/mxml"], () => {
-            const data = saveMxmlOutput(this.activity.logo);
-            this.download("xml", "data:text;utf8," + encodeURIComponent(data), filename);
-            this.activity.logo.runningMxml = false;
+            try {
+                const data = saveMxmlOutput(this.activity.logo);
+                this.download("xml", "data:text;utf8," + encodeURIComponent(data), filename);
+            } catch (e) {
+                console.error("Error generating MusicXML output: ", e);
+                if (this.activity && typeof this.activity.errorMsg === "function") {
+                    this.activity.errorMsg(
+                        `${_("Error generating MusicXML output.")} ${e.message}`
+                    );
+                }
+            } finally {
+                if (this.activity && this.activity.logo) {
+                    this.activity.logo.runningMxml = false;
+                }
+                document.body.style.cursor = "default";
+            }
         });
     }
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = { SaveInterface };
+    module.exports = {
+        SaveInterface,
+        restoreRecordedNotation,
+        prepareFreshNotation,
+        keySignatureForMidi,
+        addMidiKeySignatures
+    };
 }

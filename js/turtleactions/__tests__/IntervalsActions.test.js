@@ -28,6 +28,8 @@ describe("setupIntervalsActions", () => {
 
         global._ = x => x;
         global.NOINPUTERRORMSG = "NOINPUT";
+        global.NANERRORMSG = "Not a number.";
+        global.isUnsafeObjectKey = key => ["__proto__", "constructor", "prototype"].includes(key);
 
         // Mock temperament globals only for this test
         global.isCustomTemperament = jest.fn(() => false);
@@ -66,7 +68,8 @@ describe("setupIntervalsActions", () => {
             "A#": 11,
             "Bb": 11,
             "B": 12,
-            "B#": 0
+            // B# is spelled in the octave of its letter but sounds as the next C.
+            "B#": 13
         };
 
         global.pitchToNumber = jest.fn((note, octave, keySig, temperament) => {
@@ -98,6 +101,7 @@ describe("setupIntervalsActions", () => {
                 semitoneIntervals: [],
                 ratioIntervals: [],
                 noteDirection: 1,
+                inDefineMode: false,
                 defineMode: []
             }
         };
@@ -209,8 +213,8 @@ describe("setupIntervalsActions", () => {
         expect(typeof Singer.IntervalsActions.GetIntervalNumber(0)).toBe("number");
     });
 
-    test("GetIntervalNumber handles B to B# enharmonic (same octave)", () => {
-        // B (12) to B# (0) should be 1 semitone (minor second), not 12
+    test("GetIntervalNumber handles B to B# (same octave)", () => {
+        // B (12) to B# (13) is an augmented unison: 1 semitone
         GetNotesForInterval.mockReturnValueOnce({
             firstNote: "B",
             secondNote: "B#",
@@ -219,14 +223,14 @@ describe("setupIntervalsActions", () => {
         expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(1);
     });
 
-    test("GetIntervalNumber handles B to Cb enharmonic (same octave)", () => {
-        // B (12) to Cb (0) should be 1 semitone (minor second), not 12
+    test("GetIntervalNumber handles B up to Cb as the same pitch", () => {
+        // B4 up to Cb5 is a diminished second: Cb5 sounds as B4, so 0 semitones
         GetNotesForInterval.mockReturnValueOnce({
             firstNote: "B",
             secondNote: "Cb",
             octave: 0
         });
-        expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(1);
+        expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(0);
     });
 
     test("GetIntervalNumber handles C to Cb (same octave)", () => {
@@ -239,14 +243,24 @@ describe("setupIntervalsActions", () => {
         expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(1);
     });
 
-    test("GetIntervalNumber handles Cb to B (same octave)", () => {
-        // Cb (0) to B (12) should be 1 semitone (wrap-around)
+    test("GetIntervalNumber handles Cb up to B in the same octave", () => {
+        // Cb4 sounds as B3, so Cb4 up to B4 is an augmented seventh: 12 semitones
         GetNotesForInterval.mockReturnValueOnce({
             firstNote: "Cb",
             secondNote: "B",
             octave: 0
         });
-        expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(1);
+        expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(12);
+    });
+
+    test("GetIntervalNumber handles Cb down to B as the same pitch", () => {
+        // Cb4 down to B3 is a diminished second below: 0 semitones
+        GetNotesForInterval.mockReturnValueOnce({
+            firstNote: "Cb",
+            secondNote: "B",
+            octave: -1
+        });
+        expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(0);
     });
 
     test("GetIntervalNumber handles normal interval correctly", () => {
@@ -369,6 +383,253 @@ describe("setupIntervalsActions", () => {
         });
     });
 
+    describe("GetIntervalSemitones", () => {
+        test("calculates correct semitones for standard intervals within one octave", () => {
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "C", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "Db", 0)).toBe(1);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D", 0)).toBe(2);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "Eb", 0)).toBe(3);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "E", 0)).toBe(4);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "F", 0)).toBe(5);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "F#", 0)).toBe(6);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "G", 0)).toBe(7);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "Ab", 0)).toBe(8);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "A", 0)).toBe(9);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "Bb", 0)).toBe(10);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "B", 0)).toBe(11);
+        });
+
+        test("calculates correct semitones across octave boundaries", () => {
+            // B4 up to D5 is a minor third (3 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("B", "D", 0)).toBe(3);
+            // C4 up to C5 is an octave (12 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "C", 1)).toBe(12);
+            // C4 up to D5 is a major ninth (14 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D", 1)).toBe(14);
+            // C4 up to D6 is 2 octaves + major second (26 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D", 2)).toBe(26);
+        });
+
+        test("calculates correct semitones for descending intervals", () => {
+            // G4 down to C4 is a fifth (7 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("G", "C", -1)).toBe(7);
+            // C5 down to C4 is an octave (12 semitones)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "C", -1)).toBe(12);
+        });
+
+        test("defensively handles non-string, empty, or NaN pitch inputs", () => {
+            expect(Singer.IntervalsActions.GetIntervalSemitones(null, "C", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", undefined, 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("", "C", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones(NaN, "C", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", NaN, 0)).toBe(0);
+        });
+
+        test("returns zero when pitch converter mock returns NaN or non-number", () => {
+            global.pitchToNumber.mockReturnValueOnce(NaN);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D", 0)).toBe(0);
+
+            global.pitchToNumber.mockReturnValueOnce("not-a-number");
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D", 0)).toBe(0);
+        });
+
+        test("calculates correct semitones for repeated accidentals such as C### and G###", () => {
+            // C### and G### are both 3 sharps above their natural notes; distance is 7 semitones (fifth)
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C###", "G###", 0)).toBe(7);
+            // Unequal repeated accidentals ensure the third accidental on the destination is counted
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C##", "G###", 0)).toBe(8);
+            // Dbbb and Abbb are both 3 flats below their natural notes; distance is 7 semitones
+            expect(Singer.IntervalsActions.GetIntervalSemitones("Dbbb", "Abbb", 0)).toBe(7);
+        });
+
+        test("calculates correct semitones for asymmetric Unicode double-sharp (𝄪) and double-flat (𝄫)", () => {
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D𝄫", 0)).toBe(0);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "D𝄪", 0)).toBe(4);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C", "F𝄫", 0)).toBe(3);
+            expect(Singer.IntervalsActions.GetIntervalSemitones("C𝄪", "G", 0)).toBe(5);
+        });
+    });
+
+    describe("Microtonal and temperament diatonic interval names in GetCurrentInterval", () => {
+        let originalTemperament;
+        let originalMap;
+        let originalPitchToNumber;
+        let originalGetCurrentEDO;
+
+        beforeEach(() => {
+            originalTemperament = logo.synth.inTemperament;
+            originalMap = global.SEMITONETOINTERVALMAP;
+            originalPitchToNumber = global.pitchToNumber;
+            originalGetCurrentEDO = global.getCurrentEDO;
+
+            // Load real SEMITONETOINTERVALMAP
+            const { SEMITONETOINTERVALMAP: REAL_MAP } = require("../../utils/musicutils-i18n.js");
+            global.SEMITONETOINTERVALMAP = REAL_MAP;
+
+            // Use real pitchToNumber to verify full integration across temperaments
+            const {
+                pitchToNumber: realPitchToNumber
+            } = require("../../utils/musicutils-pitchscale.js");
+            global.pitchToNumber = realPitchToNumber;
+
+            const {
+                getCurrentEDO: realGetCurrentEDO
+            } = require("../../utils/musicutils-temperament.js");
+            global.getCurrentEDO = realGetCurrentEDO;
+
+            global.TEMPERAMENT = {
+                "equal": { pitchNumber: 12 },
+                "equal19": { pitchNumber: 19 },
+                "equal31": { pitchNumber: 31 },
+                "equal53": { pitchNumber: 53 },
+                // The real definition, so pitch positions and the octave length agree.
+                "1/4 comma meantone": {
+                    pitchNumber: require("../../utils/musicutils-temperament.js").TEMPERAMENT[
+                        "1/4 comma meantone"
+                    ].pitchNumber
+                },
+                "just intonation": { pitchNumber: 12 },
+                "Pythagorean": { pitchNumber: 12 }
+            };
+        });
+
+        afterEach(() => {
+            logo.synth.inTemperament = originalTemperament;
+            global.SEMITONETOINTERVALMAP = originalMap;
+            global.pitchToNumber = originalPitchToNumber;
+            global.getCurrentEDO = originalGetCurrentEDO;
+        });
+
+        test("19-EDO recognizes standard diatonic intervals correctly", () => {
+            logo.synth.inTemperament = "equal19";
+
+            const check = (first, second, oct = 0) => {
+                const notes = { firstNote: first, secondNote: second, octave: oct };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                return Singer.IntervalsActions.GetCurrentInterval(0);
+            };
+
+            expect(check("C", "G")).toBe("Perfect fifth");
+            expect(check("C", "E")).toBe("Major third");
+            expect(check("C", "Eb")).toBe("Minor third");
+            expect(check("C", "F#")).toBe("Augmented fourth");
+            expect(check("C", "Gb")).toBe("Diminished fifth");
+            expect(check("C", "C", 1)).toBe("Perfect octave");
+            expect(check("C", "D", 1)).toBe("Major ninth");
+            expect(check("G", "C", -1)).toBe("Perfect fifth below");
+            expect(check("C", "C", -1)).toBe("Perfect octave below");
+            expect(check("C", "D", 2)).toBe("Major second, plus two octaves");
+        });
+
+        test("31-EDO recognizes standard diatonic intervals without misidentification", () => {
+            logo.synth.inTemperament = "equal31";
+
+            const check = (first, second, oct = 0) => {
+                const notes = { firstNote: first, secondNote: second, octave: oct };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                return Singer.IntervalsActions.GetCurrentInterval(0);
+            };
+
+            expect(check("C", "G")).toBe("Perfect fifth");
+            expect(check("C", "E")).toBe("Major third");
+            expect(check("C", "Eb")).toBe("Minor third");
+            expect(check("C", "C", 1)).toBe("Perfect octave");
+            expect(check("C", "D", 1)).toBe("Major ninth");
+            expect(check("G", "C", -1)).toBe("Perfect fifth below");
+            // Regression: C##6 down to Dbb4 in 31-EDO reduces two semitone octaves (26 -> 2)
+            // for SEMITONETOINTERVALMAP lookup, which has no entry for letterGap=6; the
+            // step fallback must pair with the single 31-step octave removed (61 -> 30).
+            expect(check("C##", "Dbb", -2)).toBe("30 steps,  one octave below");
+        });
+
+        test("31-EDO unmapped fallback counts active-step octaves rather than semitone octaves (C##6 to Dbb4 and C##4 to Ebb6)", () => {
+            logo.synth.inTemperament = "equal31";
+
+            const downNotes = { firstNote: "C##", secondNote: "Dbb", octave: -2 };
+            GetNotesForInterval.mockReturnValueOnce(downNotes);
+            GetNotesForInterval.mockReturnValueOnce(downNotes);
+
+            expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe(
+                "30 steps,  one octave below"
+            );
+
+            // C##4 up to Ebb6 in 31-EDO spans 68 steps (two active-step octaves + 6 steps)
+            // while semitones = 24 only triggers one semitone-octave reduction (24 -> 12).
+            const upNotes = { firstNote: "C##", secondNote: "Ebb", octave: 2 };
+            GetNotesForInterval.mockReturnValueOnce(upNotes);
+            GetNotesForInterval.mockReturnValueOnce(upNotes);
+
+            expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("6 steps, plus two octaves");
+        });
+
+        test("1/4 comma meantone recognizes diatonic intervals", () => {
+            logo.synth.inTemperament = "1/4 comma meantone";
+
+            const check = (first, second, oct = 0) => {
+                const notes = { firstNote: first, secondNote: second, octave: oct };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                return Singer.IntervalsActions.GetCurrentInterval(0);
+            };
+
+            expect(check("C", "G")).toBe("Perfect fifth");
+            expect(check("C", "E")).toBe("Major third");
+            expect(check("C", "C", 1)).toBe("Perfect octave");
+        });
+
+        test("just intonation and Pythagorean recognize diatonic intervals", () => {
+            const check = (first, second, oct = 0) => {
+                const notes = { firstNote: first, secondNote: second, octave: oct };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                return Singer.IntervalsActions.GetCurrentInterval(0);
+            };
+
+            logo.synth.inTemperament = "just intonation";
+            expect(check("C", "G")).toBe("Perfect fifth");
+            expect(check("C", "E")).toBe("Major third");
+            expect(check("C", "C", 1)).toBe("Perfect octave");
+
+            logo.synth.inTemperament = "Pythagorean";
+            expect(check("C", "G")).toBe("Perfect fifth");
+            expect(check("C", "E")).toBe("Major third");
+            expect(check("C", "C", 1)).toBe("Perfect octave");
+        });
+
+        test("53-EDO recognizes diatonic intervals with repeated accidentals such as C### and G###", () => {
+            // Register 53-EDO where the real EDO resolver reads it.
+            const temperaments = require("../../utils/musicutils-temperament.js");
+            temperaments.addTemperamentToDictionary("equal53", { pitchNumber: 53 });
+            const realPitchToNumber = global.pitchToNumber;
+            // 53-EDO positions: a fifth is 31 steps and a sharp (apotome) is 5.
+            const steps53 = { "C###": 15, "G###": 46 };
+            global.pitchToNumber = (note, oct, key, temperament) =>
+                temperament === "equal53"
+                    ? steps53[note]
+                    : realPitchToNumber(note, oct, key, temperament);
+
+            try {
+                logo.synth.inTemperament = "equal53";
+                expect(global.getCurrentEDO("equal53")).toBe(53);
+
+                const notes = { firstNote: "C###", secondNote: "G###", octave: 0 };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                // 31 active steps: the 53-EDO path is the one being checked.
+                expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(31);
+
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                // Named from the standard spelling, not reported as "31 steps".
+                expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("Perfect fifth");
+            } finally {
+                delete temperaments.TEMPERAMENT.equal53;
+            }
+        });
+    });
+
     describe("GetModename exact-vs-localized match precedence", () => {
         afterEach(() => {
             global._ = x => x;
@@ -435,12 +696,52 @@ describe("setupIntervalsActions", () => {
             expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(22);
         });
 
-        test("uses the absolute step difference, not the sum, when the forward (wrap-around) distance is larger", () => {
-            // G (8) -> E (5): |8-5| = 3, but the forward distance (8 -> ... -> E going up)
-            // is 9. The smaller of the two (3) is correct; the raw sum (13) is not,
-            // and would incorrectly lose out to the forward distance in the min().
+        test("octave === 0 counts up from the first note, across C when needed", () => {
+            // G up to E (G4 -> E5) is a major sixth, not the minor third G4 -> E4.
             GetNotesForInterval.mockReturnValueOnce({ firstNote: "G", secondNote: "E", octave: 0 });
+            expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(9);
+        });
+
+        test("reads lowercase note letters", () => {
+            // Like the real pitchToNumber, accept lowercase names.
+            pitchToNumber.mockImplementation(note => ALLNOTESTEP[note.toUpperCase()] || 0);
+            GetNotesForInterval.mockReturnValueOnce({ firstNote: "a", secondNote: "c", octave: 0 });
             expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(3);
+        });
+
+        test("adds no octave shift for names that do not start with a letter", () => {
+            // Without a letter to count, a unison must stay 0 steps, not 12.
+            GetNotesForInterval.mockReturnValueOnce({
+                firstNote: "sol",
+                secondNote: "sol",
+                octave: 0
+            });
+            expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(0);
+        });
+
+        test("octave === -1 counts down from the first note", () => {
+            // G down to E (G4 -> E4) is a minor third.
+            GetNotesForInterval.mockReturnValueOnce({
+                firstNote: "G",
+                secondNote: "E",
+                octave: -1
+            });
+            expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(3);
+        });
+
+        test.each([
+            ["A", "C", 3],
+            ["A", "E", 7],
+            ["B", "F", 6],
+            ["G", "D", 7],
+            ["E", "C", 8]
+        ])("%s up to %s across C (octave === 0) is %i semitones", (first, second, steps) => {
+            GetNotesForInterval.mockReturnValueOnce({
+                firstNote: first,
+                secondNote: second,
+                octave: 0
+            });
+            expect(Singer.IntervalsActions.GetIntervalNumber(0)).toBe(steps);
         });
     });
 
@@ -502,6 +803,30 @@ describe("setupIntervalsActions", () => {
             expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("perfect, plus one octave");
         });
 
+        // Octaves are from GetNotesForInterval for each pair, e.g. C5 -> A3 is
+        // 9 letter steps down, so octave is Math.floor(-9 / 7) = -2.
+        test.each([
+            ["C5 -> A3", "C", "A", -2, "s15g2 below"],
+            ["G5 -> C4", "G", "C", -2, "s19g4 below"],
+            ["C6 -> A3", "C", "A", -3, "s3g2,  two octaves below"],
+            ["C6 -> D4", "C", "D", -2, "s10g6,  one octave below"],
+            ["C2 -> Cb4", "C", "Cb", 2, "s11g0, plus one octave"]
+        ])(
+            "%s counts only the octaves taken off the name",
+            (_pair, first, second, octave, name) => {
+                global.SEMITONETOINTERVALMAP = Array(22)
+                    .fill(null)
+                    .map((row, steps) =>
+                        Array.from({ length: 7 }, (cell, gap) => `s${steps}g${gap}`)
+                    );
+                const notes = { firstNote: first, secondNote: second, octave };
+                GetNotesForInterval.mockReturnValueOnce(notes);
+                GetNotesForInterval.mockReturnValueOnce(notes);
+
+                expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe(name);
+            }
+        );
+
         test("falls back to 'N steps' when SEMITONETOINTERVALMAP has no entry for the interval", () => {
             // G -> C, octave 1: letter-gap wraps and totalIntervals (17) has no
             // corresponding row in the default 13-row SEMITONETOINTERVALMAP mock.
@@ -521,9 +846,9 @@ describe("setupIntervalsActions", () => {
                 1: { 0: "augmented unison", 1: "minor second" }
             };
 
-            // B -> C, octave 0: a natural half-step (totalIntervals 1), but spelled with
-            // letters 6 apart (B is index 6, C is index 0), which isn't one of row 1's keys.
-            const notes = { firstNote: "B", secondNote: "C", octave: 0 };
+            // B# up to Db: one half-step (totalIntervals 1), but spelled two letters
+            // apart (a doubly diminished third), which isn't one of row 1's keys.
+            const notes = { firstNote: "B#", secondNote: "Db", octave: 0 };
             GetNotesForInterval.mockReturnValueOnce(notes);
             GetNotesForInterval.mockReturnValueOnce(notes);
 
@@ -557,12 +882,13 @@ describe("setupIntervalsActions", () => {
                 expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("lg3");
             });
 
-            test("does not wrap the letter gap when octave === 0, even if the first index exceeds the second", () => {
+            test("wraps the letter gap when octave === 0 and the interval crosses C", () => {
+                // G up to C (G4 -> C5) is a fourth: letter gap 3, not 4.
                 const notes = { firstNote: "G", secondNote: "C", octave: 0 };
                 GetNotesForInterval.mockReturnValueOnce(notes);
                 GetNotesForInterval.mockReturnValueOnce(notes);
 
-                expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("lg4");
+                expect(Singer.IntervalsActions.GetCurrentInterval(0)).toBe("lg3");
             });
 
             test("computes an asymmetric letter gap correctly (D -> G, no wrap needed)", () => {
@@ -733,7 +1059,7 @@ describe("setupIntervalsActions", () => {
     test("setScalarInterval dispatches to setDispatchBlock when blk is registered", () => {
         activity.blocks.blockList.blk = {};
         Singer.IntervalsActions.setScalarInterval(2, 0, "blk");
-        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_interval_0");
+        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_interval_0_blk");
     });
 
     test("setScalarInterval does not dispatch when blk is not registered", () => {
@@ -765,7 +1091,7 @@ describe("setupIntervalsActions", () => {
 
         Singer.IntervalsActions.setScalarInterval(2, 0, undefined);
 
-        expect(mockMouse.MB.listeners).toContain("_interval_0");
+        expect(mockMouse.MB.listeners).toContain("_interval_0_undefined");
     });
 
     test("setChordInterval push + pop", () => {
@@ -809,7 +1135,7 @@ describe("setupIntervalsActions", () => {
     test("setChordInterval dispatches to setDispatchBlock when blk is registered", () => {
         activity.blocks.blockList.blk = {};
         Singer.IntervalsActions.setChordInterval([1, 0], 0, "blk");
-        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_chord_interval_0");
+        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_chord_interval_0_blk");
     });
 
     test("setChordInterval MusicBlocks.isRun adds to mouse listeners", () => {
@@ -819,7 +1145,7 @@ describe("setupIntervalsActions", () => {
 
         Singer.IntervalsActions.setChordInterval([2, 1], 0, undefined);
 
-        expect(mockMouse.MB.listeners).toContain("_chord_interval_0");
+        expect(mockMouse.MB.listeners).toContain("_chord_interval_0_undefined");
     });
 
     test("setSemitoneInterval zero ignored", () => {
@@ -857,6 +1183,31 @@ describe("setupIntervalsActions", () => {
         expect(turtle.singer.semitoneIntervals).toEqual([[-2, 1]]);
     });
 
+    test("setSemitoneInterval rejects Infinity with an error and stores nothing", () => {
+        Singer.IntervalsActions.setSemitoneInterval(Infinity, 0, "blk");
+        expect(activity.errorMsg).toHaveBeenCalledWith("Not a number.", "blk");
+        expect(turtle.singer.semitoneIntervals).toEqual([]);
+        expect(logo.setDispatchBlock).not.toHaveBeenCalled();
+    });
+
+    test("setSemitoneInterval rejects -Infinity with an error and stores nothing", () => {
+        Singer.IntervalsActions.setSemitoneInterval(-Infinity, 0, "blk");
+        expect(activity.errorMsg).toHaveBeenCalledWith("Not a number.", "blk");
+        expect(turtle.singer.semitoneIntervals).toEqual([]);
+    });
+
+    test("setSemitoneInterval rejects NaN with an error and stores nothing", () => {
+        Singer.IntervalsActions.setSemitoneInterval(NaN, 0, "blk");
+        expect(activity.errorMsg).toHaveBeenCalledWith("Not a number.", "blk");
+        expect(turtle.singer.semitoneIntervals).toEqual([]);
+    });
+
+    test("setSemitoneInterval still accepts a finite value after a rejection", () => {
+        Singer.IntervalsActions.setSemitoneInterval(Infinity, 0, "blk");
+        Singer.IntervalsActions.setSemitoneInterval(5, 0, "blk");
+        expect(turtle.singer.semitoneIntervals).toEqual([[5, 1]]);
+    });
+
     test("setSemitoneInterval does not dispatch when blk is not registered", () => {
         Singer.IntervalsActions.setSemitoneInterval(2, 0, "unregistered_blk");
         expect(logo.setDispatchBlock).not.toHaveBeenCalled();
@@ -882,7 +1233,7 @@ describe("setupIntervalsActions", () => {
     test("setSemitoneInterval dispatches to setDispatchBlock when blk is registered", () => {
         activity.blocks.blockList.blk = {};
         Singer.IntervalsActions.setSemitoneInterval(2, 0, "blk");
-        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_semitone_interval_0");
+        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_semitone_interval_0_blk");
     });
 
     test("setSemitoneInterval MusicBlocks.isRun adds to mouse listeners", () => {
@@ -892,7 +1243,7 @@ describe("setupIntervalsActions", () => {
 
         Singer.IntervalsActions.setSemitoneInterval(3, 0, undefined);
 
-        expect(mockMouse.MB.listeners).toContain("_semitone_interval_0");
+        expect(mockMouse.MB.listeners).toContain("_semitone_interval_0_undefined");
     });
 
     test("setRatioInterval push + pop", () => {
@@ -943,7 +1294,7 @@ describe("setupIntervalsActions", () => {
     test("setRatioInterval dispatches to setDispatchBlock when blk is registered", () => {
         activity.blocks.blockList.blk = {};
         Singer.IntervalsActions.setRatioInterval(1.5, 0, "blk");
-        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_ratio_interval_0");
+        expect(logo.setDispatchBlock).toHaveBeenCalledWith("blk", 0, "_ratio_interval_0_blk");
     });
 
     test("setRatioInterval MusicBlocks.isRun adds to mouse listeners", () => {
@@ -953,7 +1304,7 @@ describe("setupIntervalsActions", () => {
 
         Singer.IntervalsActions.setRatioInterval(2.0, 0, undefined);
 
-        expect(mockMouse.MB.listeners).toContain("_ratio_interval_0");
+        expect(mockMouse.MB.listeners).toContain("_ratio_interval_0_undefined");
     });
 
     test("defineMode success path", () => {
@@ -970,6 +1321,39 @@ describe("setupIntervalsActions", () => {
 
         expect(activity.errorMsg).not.toHaveBeenCalled();
         expect(MUSICALMODES.custom).toEqual([4, 3, 5]);
+    });
+
+    test("defineMode rejects __proto__ without touching MUSICALMODES", () => {
+        let listener;
+        logo.setTurtleListener.mockImplementation((_, __, fn) => (listener = fn));
+
+        Singer.IntervalsActions.defineMode("__proto__", 0, "blk");
+
+        expect(activity.errorMsg).toHaveBeenCalledWith("Invalid mode name.", "blk");
+        expect(turtle.singer.inDefineMode).toBe(false);
+        expect(logo.setDispatchBlock).not.toHaveBeenCalled();
+        // If a listener had been registered, running it would re-point
+        // the registry's prototype; assert the invariant either way.
+        if (listener !== undefined) {
+            turtle.singer.defineMode.push(0, 2, 4, 5, 7, 9, 11);
+            listener();
+        }
+        expect(Object.getPrototypeOf(global.MUSICALMODES)).toBe(Object.prototype);
+        expect(Object.prototype.hasOwnProperty.call(global.MUSICALMODES, "__proto__")).toBe(false);
+        expect(Object.keys(global.MUSICALMODES).sort()).toEqual(["custom", "major", "minor"]);
+    });
+
+    test("defineMode rejects constructor with an error and stores nothing", () => {
+        Singer.IntervalsActions.defineMode("constructor", 0, "blk");
+        expect(activity.errorMsg).toHaveBeenCalledWith("Invalid mode name.", "blk");
+        expect(turtle.singer.inDefineMode).toBe(false);
+        expect(logo.setTurtleListener).not.toHaveBeenCalled();
+    });
+
+    test("defineMode rejects an unsafe name regardless of case", () => {
+        Singer.IntervalsActions.defineMode("__PROTO__", 0, "blk");
+        expect(activity.errorMsg).toHaveBeenCalledWith("Invalid mode name.", "blk");
+        expect(turtle.singer.inDefineMode).toBe(false);
     });
 
     test("defineMode calculates the same steps after ignoring a repeated pitch", () => {
@@ -1341,6 +1725,118 @@ describe("setupIntervalsActions", () => {
         test("falls back to 12 when no temperament is set", () => {
             logo.synth.inTemperament = undefined;
             expect(Singer.IntervalsActions.getTemperamentLength()).toBe(12);
+        });
+    });
+
+    describe("nested clamp isolation", () => {
+        let callbacks;
+
+        beforeEach(() => {
+            callbacks = {};
+            logo.setTurtleListener.mockImplementation((t, name, cb) => {
+                callbacks[name] = cb;
+            });
+        });
+
+        test("nested setScalarInterval blocks have isolated listeners and pop in order", () => {
+            Singer.IntervalsActions.setScalarInterval(3, 0, 1);
+            Singer.IntervalsActions.setScalarInterval(5, 0, 2);
+            expect(turtle.singer.intervals).toEqual([3, 5]);
+
+            callbacks["_interval_0_2"]();
+            expect(turtle.singer.intervals).toEqual([3]);
+
+            callbacks["_interval_0_1"]();
+            expect(turtle.singer.intervals).toEqual([]);
+        });
+
+        test("nested setChordInterval blocks have isolated listeners and pop in order", () => {
+            Singer.IntervalsActions.setChordInterval([3, 0], 0, 1);
+            Singer.IntervalsActions.setChordInterval([5, 1], 0, 2);
+            expect(turtle.singer.chordIntervals).toEqual([
+                [3, 0],
+                [5, 1]
+            ]);
+
+            callbacks["_chord_interval_0_2"]();
+            expect(turtle.singer.chordIntervals).toEqual([[3, 0]]);
+
+            callbacks["_chord_interval_0_1"]();
+            expect(turtle.singer.chordIntervals).toEqual([]);
+        });
+
+        test("nested setSemitoneInterval blocks have isolated listeners and pop in order", () => {
+            Singer.IntervalsActions.setSemitoneInterval(4, 0, 1);
+            Singer.IntervalsActions.setSemitoneInterval(7, 0, 2);
+            expect(turtle.singer.semitoneIntervals).toEqual([
+                [4, 1],
+                [7, 0]
+            ]);
+
+            callbacks["_semitone_interval_0_2"]();
+            expect(turtle.singer.semitoneIntervals).toEqual([[4, 1]]);
+
+            callbacks["_semitone_interval_0_1"]();
+            expect(turtle.singer.semitoneIntervals).toEqual([]);
+        });
+
+        test("nested setRatioInterval blocks have isolated listeners and pop in order", () => {
+            Singer.IntervalsActions.setRatioInterval(1.5, 0, 1);
+            Singer.IntervalsActions.setRatioInterval(2.0, 0, 2);
+            expect(turtle.singer.ratioIntervals).toEqual([1.5, 2.0]);
+
+            callbacks["_ratio_interval_0_2"]();
+            expect(turtle.singer.ratioIntervals).toEqual([1.5]);
+
+            callbacks["_ratio_interval_0_1"]();
+            expect(turtle.singer.ratioIntervals).toEqual([]);
+        });
+    });
+
+    describe("nested clamp isolation (real setTurtleListener)", () => {
+        beforeEach(() => {
+            turtle.listeners = {};
+            activity.stage = {
+                addEventListener: jest.fn(),
+                removeEventListener: jest.fn()
+            };
+            activity.logo.stage = activity.stage;
+            activity.logo.turtles = activity.turtles;
+            activity.logo.setTurtleListener = (t, name, cb) => {
+                const tur = activity.turtles.ithTurtle(t);
+                if (name in tur.listeners) {
+                    activity.stage.removeEventListener(name, tur.listeners[name], false);
+                }
+                tur.listeners[name] = cb;
+                activity.stage.addEventListener(name, cb, false);
+            };
+        });
+
+        test("nested clamps register distinct listeners so inner clamp does not overwrite outer clamp on stage", () => {
+            Singer.IntervalsActions.setScalarInterval(3, 0, 1);
+            expect(activity.stage.addEventListener).toHaveBeenCalledWith(
+                "_interval_0_1",
+                expect.any(Function),
+                false
+            );
+
+            Singer.IntervalsActions.setScalarInterval(5, 0, 2);
+            expect(activity.stage.addEventListener).toHaveBeenCalledWith(
+                "_interval_0_2",
+                expect.any(Function),
+                false
+            );
+
+            // Outer listener was not overwritten or removed when inner registered
+            expect(activity.stage.removeEventListener).not.toHaveBeenCalled();
+
+            // Inner completes
+            turtle.listeners["_interval_0_2"]();
+            expect(turtle.singer.intervals).toEqual([3]);
+
+            // Outer completes
+            turtle.listeners["_interval_0_1"]();
+            expect(turtle.singer.intervals).toEqual([]);
         });
     });
 });

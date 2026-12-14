@@ -12,7 +12,7 @@
 /*
    global
 
-   _, hideOnClickOutside, toggleExpandable, updateCheckboxes, ClipboardJS
+   _, hideOnClickOutside, toggleExpandable, updateCheckboxes, ClipboardJS, jQuery, createCardFragment
 */
 /*
    exported
@@ -28,6 +28,9 @@ class GlobalCard {
         this.likeTimeout = null;
         this.likePending = false;
         this.clipboard = null;
+        this._tooltipped = null;
+        this._shareRepositionHandler = null;
+        this._shareRepositionFrame = null;
         this.PlaceholderMBImage = "images/mbgraphic.png";
         this.PlaceholderTBImage = "images/tbgraphic.png";
 
@@ -66,8 +69,9 @@ class GlobalCard {
                             )}" id="global-project-merge-{ID}"><i class="material-icons">merge_type</i></a> 
                             <a class="project-icon tooltipped" data-position="bottom" data-delay="50" data-tooltip="${`${
                                 Planet.ProjectStorage.isLiked(this.id) ? "Unlike" : "Like"
-                            } project`}"><i class="material-icons" id="global-like-icon-{ID}"></i><span class="likes-count" id="global-project-likes-{ID}"></span></a> 
-                            <div id="global-share-{ID}"> 
+                            } project`}"><i class="material-icons" id="global-like-icon-{ID}"></i><span class="likes-count" id="global-project-likes-{ID}"></span></a>
+
+                            <div class="global-share-container" id="global-share-{ID}">
                                 <a class="project-icon tooltipped" data-position="bottom" data-delay="50" data-tooltip="${_(
                                     "Share project"
                                 )}" id="global-project-share-{ID}"><i class="material-icons">share</i></a> 
@@ -114,10 +118,49 @@ class GlobalCard {
         }
     }
 
+    _positionShareCard(shareBox, trigger) {
+        const gap = 8;
+        const viewportPadding = 12;
+
+        shareBox.classList.remove("share-card-above", "share-card-below");
+
+        // Reset previous constraints before measuring the popup again.
+        shareBox.style.maxHeight = "";
+        shareBox.style.left = "";
+        shareBox.style.right = "";
+
+        const triggerRect = trigger.getBoundingClientRect();
+        const shareRect = shareBox.getBoundingClientRect();
+        const container = shareBox.offsetParent || shareBox.parentElement;
+        const containerRect = container ? container.getBoundingClientRect() : { left: 0 };
+
+        // Keep the popup horizontally inside the viewport.
+        const minLeft = viewportPadding;
+        const maxLeft = window.innerWidth - viewportPadding - shareRect.width;
+        const left = Math.min(Math.max(minLeft, shareRect.left), maxLeft);
+
+        shareBox.style.left = `${left - containerRect.left}px`;
+        shareBox.style.right = "auto";
+
+        const spaceBelow = Math.max(0, window.innerHeight - triggerRect.bottom - gap);
+        const spaceAbove = Math.max(0, triggerRect.top - gap);
+
+        if (spaceBelow < shareRect.height && spaceAbove > spaceBelow) {
+            shareBox.classList.add("share-card-above");
+            shareBox.style.maxHeight = `${spaceAbove}px`;
+        } else {
+            shareBox.classList.add("share-card-below");
+            shareBox.style.maxHeight = `${spaceBelow}px`;
+        }
+    }
+
     render() {
         const Planet = this.Planet;
-        const html = this.renderData.replace(new RegExp("{ID}", "g"), this.id);
-        const frag = document.createRange().createContextualFragment(html);
+        const renderCardFragment =
+            typeof createCardFragment === "function"
+                ? createCardFragment
+                : require("./helper").createCardFragment;
+        const frag = renderCardFragment(this.renderData, this.id);
 
         // ── Thumbnail (lazy) ─────────────────────────────────────────────
         // Cards render immediately with a shimmer placeholder.
@@ -228,14 +271,70 @@ class GlobalCard {
 
         frag.getElementById(`global-project-share-${this.id}`).addEventListener("click", evt => {
             const s = document.getElementById(`global-sharebox-${this.id}`);
+            const trigger = evt.currentTarget;
+            const card = trigger.closest(".card");
+
+            const stopRepositioning = () => {
+                if (this._shareRepositionHandler) {
+                    window.removeEventListener("resize", this._shareRepositionHandler);
+                    window.removeEventListener("scroll", this._shareRepositionHandler, true);
+                    this._shareRepositionHandler = null;
+                }
+
+                if (this._shareRepositionFrame !== null) {
+                    window.cancelAnimationFrame(this._shareRepositionFrame);
+                    this._shareRepositionFrame = null;
+                }
+            };
 
             if (s.style.display === "none") {
                 s.style.display = "initial";
+
+                if (card) {
+                    card.classList.add("share-popup-open");
+                }
+
+                this._positionShareCard(s, trigger);
+
+                stopRepositioning();
+
+                this._shareRepositionHandler = () => {
+                    if (s.style.display === "none" || this._shareRepositionFrame !== null) {
+                        return;
+                    }
+
+                    this._shareRepositionFrame = window.requestAnimationFrame(() => {
+                        this._shareRepositionFrame = null;
+
+                        if (s.style.display !== "none") {
+                            this._positionShareCard(s, trigger);
+                        }
+                    });
+                };
+
+                window.addEventListener("resize", this._shareRepositionHandler);
+                window.addEventListener("scroll", this._shareRepositionHandler, true);
+
                 hideOnClickOutside(
                     [document.getElementById(`global-share-${this.id}`)],
-                    `global-sharebox-${this.id}`
+                    `global-sharebox-${this.id}`,
+                    () => {
+                        if (card) {
+                            card.classList.remove("share-popup-open");
+                        }
+
+                        stopRepositioning();
+                    }
                 );
-            } else s.style.display = "none";
+            } else {
+                s.style.display = "none";
+
+                if (card) {
+                    card.classList.remove("share-popup-open");
+                }
+
+                stopRepositioning();
+            }
         });
 
         // set share checkbox listener
@@ -257,6 +356,13 @@ class GlobalCard {
         if (advancedToggle) {
             advancedToggle.addEventListener("click", () => {
                 toggleExpandable(`global-advanced-${this.id}`, "shareurl-advanced");
+
+                const shareBox = document.getElementById(`global-sharebox-${this.id}`);
+                const shareTrigger = document.getElementById(`global-project-share-${this.id}`);
+
+                if (shareBox && shareTrigger) {
+                    this._positionShareCard(shareBox, shareTrigger);
+                }
             });
         }
 
@@ -271,26 +377,31 @@ class GlobalCard {
             this.like();
         });
 
+        this._tooltipped = frag.querySelectorAll(".tooltipped");
+        const copyButton = frag.querySelector(".copyshareurl");
         document.getElementById("global-projects").appendChild(frag);
+        jQuery(this._tooltipped).tooltip({ delay: 50 });
         updateCheckboxes(`global-sharebox-${this.id}`);
 
         if (this.clipboard) {
             this.clipboard.destroy();
         }
 
-        this.clipboard = new ClipboardJS(`.copyshareurl[data-clipboard-text*="${this.id}"]`);
+        this.clipboard = copyButton ? new ClipboardJS(copyButton) : null;
 
-        this.clipboard.on("success", e => {
-            console.info("Copied:", e.text);
-            this.showToast(_("Link copied to clipboard!"));
-            e.clearSelection();
-        });
+        if (this.clipboard) {
+            this.clipboard.on("success", e => {
+                console.info("Copied:", e.text);
+                this.showToast(_("Link copied to clipboard!"));
+                e.clearSelection();
+            });
 
-        this.clipboard.on("error", e => {
-            console.warn("Failed to copy to clipboard");
-            console.error("Failed to copy:", e.action);
-            this.showToast(_("Failed to copy link to clipboard"), true);
-        });
+            this.clipboard.on("error", e => {
+                console.warn("Failed to copy to clipboard");
+                console.error("Failed to copy:", e.action);
+                this.showToast(_("Failed to copy link to clipboard"), true);
+            });
+        }
     }
 
     /**
@@ -338,9 +449,27 @@ class GlobalCard {
     }
 
     cleanup() {
+        if (this._tooltipped) {
+            if (this._tooltipped.length > 0) {
+                jQuery(this._tooltipped).tooltip("remove");
+            }
+            this._tooltipped = null;
+        }
+
         if (this._thumbObserver) {
             this._thumbObserver.disconnect();
             this._thumbObserver = null;
+        }
+
+        if (this._shareRepositionHandler) {
+            window.removeEventListener("resize", this._shareRepositionHandler);
+            window.removeEventListener("scroll", this._shareRepositionHandler, true);
+            this._shareRepositionHandler = null;
+        }
+
+        if (this._shareRepositionFrame !== null) {
+            window.cancelAnimationFrame(this._shareRepositionFrame);
+            this._shareRepositionFrame = null;
         }
 
         if (this.likeTimeout) {

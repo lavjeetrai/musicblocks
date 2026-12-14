@@ -36,6 +36,7 @@ describe("setupMeterActions", () => {
         global.getMeterAnchor = getMeterAnchor;
         global.Queue = jest.fn((action, duration, blk) => ({ action, duration, blk }));
         global.last = jest.fn(array => array[array.length - 1]);
+        global.clampNumber = require("../../utils/utils-logic").clampNumber;
         global._ = jest.fn(msg => msg);
         global.rationalToFraction = jest.fn(value => [value * 4, 4]);
     });
@@ -103,6 +104,39 @@ describe("setupMeterActions", () => {
         expect(targetTurtle.singer.beatsPerMeasure).toBe(4);
         expect(targetTurtle.singer.noteValuePerBeat).toBe(1 / 4);
         expect(activity.logo.notation.notationMeter).toHaveBeenCalledWith(0, 4, 1 / 4);
+    });
+
+    it("defaults fractional beat counts instead of creating fractional meters", () => {
+        Singer.MeterActions.setMeter(3.5, 1 / 4, 0);
+        expect(targetTurtle.singer.beatsPerMeasure).toBe(4);
+        expect(activity.logo.notation.notationMeter).toHaveBeenCalledWith(0, 4, 4);
+    });
+
+    it("falls back to the default meter for a huge beat count", () => {
+        // A power block can produce 1e308, which is finite; the Rhythm
+        // Ruler would then loop once per beat and hang the tab. Counts
+        // above the meter wheel's cap of 16 get the default meter.
+        Singer.MeterActions.setMeter(1e308, 1 / 4, 0);
+        expect(targetTurtle.singer.beatsPerMeasure).toBe(4);
+    });
+
+    it("accepts a beat count of 16 but defaults above it", () => {
+        Singer.MeterActions.setMeter(16, 1 / 4, 0);
+        expect(targetTurtle.singer.beatsPerMeasure).toBe(16);
+        Singer.MeterActions.setMeter(17, 1 / 4, 0);
+        expect(targetTurtle.singer.beatsPerMeasure).toBe(4);
+    });
+
+    it("keeps ordinary beat counts unchanged", () => {
+        Singer.MeterActions.setMeter(7, 1 / 4, 0);
+        expect(targetTurtle.singer.beatsPerMeasure).toBe(7);
+    });
+
+    it("falls back to 4 when the note value is too small to invert", () => {
+        // 1 / 5e-324 overflows to Infinity, which would poison every
+        // measure-duration computation downstream.
+        Singer.MeterActions.setMeter(4, 5e-324, 0);
+        expect(targetTurtle.singer.noteValuePerBeat).toBe(4);
     });
 
     describe("default strong beats for various time signatures", () => {
@@ -234,6 +268,80 @@ describe("setupMeterActions", () => {
             expect(targetTurtle.singer.bpm).toContain(expected);
         });
 
+        test("rounds floating-point precision leakage in lower bound error message", () => {
+            rationalToFraction.mockReturnValueOnce([3, 11]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(10, 3 / 11, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "3/11 beats per minute must be greater than 27.5",
+                1
+            );
+        });
+
+        test("rounds floating-point precision leakage in upper bound error message", () => {
+            rationalToFraction.mockReturnValueOnce([3, 10]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(5000, 0.3, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "maximum 3/10 beats per minute is 833.33",
+                1
+            );
+        });
+
+        test("formats fractional thresholds correctly for 1/3 and 2/3 beat values", () => {
+            rationalToFraction.mockReturnValueOnce([1, 3]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(20, 1 / 3, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "1/3 beats per minute must be greater than 22.5",
+                1
+            );
+
+            rationalToFraction.mockReturnValueOnce([1, 3]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(800, 1 / 3, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "maximum 1/3 beats per minute is 750",
+                1
+            );
+
+            rationalToFraction.mockReturnValueOnce([2, 3]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(10, 2 / 3, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "2/3 beats per minute must be greater than 11.25",
+                1
+            );
+
+            rationalToFraction.mockReturnValueOnce([2, 3]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(400, 2 / 3, 0, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "maximum 2/3 beats per minute is 375",
+                1
+            );
+        });
+
+        test("does not trigger errors at exact min and max boundaries for fractional beats", () => {
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(22.5, 1 / 3, 0, 1);
+            expect(activity.errorMsg).not.toHaveBeenCalled();
+
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setBPM(750, 1 / 3, 0, 1);
+            expect(activity.errorMsg).not.toHaveBeenCalled();
+        });
+
+        test.each([
+            [5000, 0.25, 1000],
+            [10, 0.25, 30],
+            [120, 0.5, 120],
+            [600, 0.5, 500],
+            [10, 0.5, 15]
+        ])("setBPM(%s, %s) returns the tempo in use, %s, in its beat value", (bpm, beat, used) => {
+            expect(Singer.MeterActions.setBPM(bpm, beat, 0, 1)).toBe(used);
+        });
+
         // --- NaN / zero / negative / Infinity guard ---
         // These inputs must be rejected before any arithmetic so that a zero
         // or NaN value never enters singer.bpm and hangs the audio scheduler.
@@ -246,7 +354,7 @@ describe("setupMeterActions", () => {
         ])("setBPM(%s) shows an error and does not push to bpm", (label, badBpm) => {
             activity.errorMsg.mockClear();
             const bpmBefore = [...targetTurtle.singer.bpm];
-            Singer.MeterActions.setBPM(badBpm, 0.25, 0, 1);
+            expect(Singer.MeterActions.setBPM(badBpm, 0.25, 0, 1)).toBeNull();
             expect(activity.errorMsg).toHaveBeenCalledWith("BPM must be a positive number.", 1);
             // bpm stack must be unchanged — no bad value was stored
             expect(targetTurtle.singer.bpm).toEqual(bpmBefore);
@@ -263,7 +371,7 @@ describe("setupMeterActions", () => {
             (label, badBeatVal) => {
                 activity.errorMsg.mockClear();
                 const bpmBefore = [...targetTurtle.singer.bpm];
-                Singer.MeterActions.setBPM(120, badBeatVal, 0, 1);
+                expect(Singer.MeterActions.setBPM(120, badBeatVal, 0, 1)).toBeNull();
                 expect(activity.errorMsg).toHaveBeenCalledWith(
                     "Beat value must be a positive number.",
                     1
@@ -293,6 +401,38 @@ describe("setupMeterActions", () => {
             if (!errors.length) expect(Singer.defaultBPMFactor).toBe(TONEBPM / expected);
         });
 
+        test("rounds floating-point precision leakage in master BPM lower bound error message", () => {
+            rationalToFraction.mockReturnValueOnce([3, 11]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setMasterBPM(10, 3 / 11, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "3/11 beats per minute must be greater than 27.5",
+                1
+            );
+        });
+
+        test("rounds floating-point precision leakage in master BPM upper bound error message", () => {
+            rationalToFraction.mockReturnValueOnce([3, 10]);
+            activity.errorMsg.mockClear();
+            Singer.MeterActions.setMasterBPM(5000, 0.3, 1);
+            expect(activity.errorMsg).toHaveBeenCalledWith(
+                "maximum 3/10 beats per minute is 833.33",
+                1
+            );
+        });
+
+        test.each([
+            [5000, 0.25, 1000],
+            [10, 0.25, 30],
+            [120, 0.5, 120],
+            [600, 0.5, 500]
+        ])(
+            "setMasterBPM(%s, %s) returns the tempo in use, %s, in its beat value",
+            (bpm, beat, used) => {
+                expect(Singer.MeterActions.setMasterBPM(bpm, beat, 1)).toBe(used);
+            }
+        );
+
         test.each([
             ["NaN", NaN],
             ["zero", 0],
@@ -304,7 +444,7 @@ describe("setupMeterActions", () => {
             const masterBpmBefore = Singer.masterBPM;
             const factorBefore = Singer.defaultBPMFactor;
 
-            Singer.MeterActions.setMasterBPM(badBpm, 0.25, 1);
+            expect(Singer.MeterActions.setMasterBPM(badBpm, 0.25, 1)).toBeNull();
 
             expect(activity.errorMsg).toHaveBeenCalledWith("BPM must be a positive number.", 1);
             expect(Singer.masterBPM).toBe(masterBpmBefore);
@@ -324,7 +464,7 @@ describe("setupMeterActions", () => {
                 const masterBpmBefore = Singer.masterBPM;
                 const factorBefore = Singer.defaultBPMFactor;
 
-                Singer.MeterActions.setMasterBPM(120, badBeatValue, 1);
+                expect(Singer.MeterActions.setMasterBPM(120, badBeatValue, 1)).toBeNull();
 
                 expect(activity.errorMsg).toHaveBeenCalledWith(
                     "Beat value must be a positive number.",
@@ -696,7 +836,7 @@ describe("setupMeterActions", () => {
         Singer.MeterActions.setNoClock(0, 1);
 
         expect(targetTurtle.singer.drift).toBe(1);
-        expect(activity.logo.setDispatchBlock).toHaveBeenCalledWith(1, 0, "_drift_0");
+        expect(activity.logo.setDispatchBlock).toHaveBeenCalledWith(1, 0, "_drift_0_1");
         const listenerFunc = activity.logo.setTurtleListener.mock.calls[0][2];
         targetTurtle.singer.drift = 2;
         listenerFunc();
@@ -745,7 +885,7 @@ describe("setupMeterActions", () => {
 
         Singer.MeterActions.setNoClock(0);
 
-        expect(mockMouse.MB.listeners).toContain("_drift_0");
+        expect(mockMouse.MB.listeners).toContain("_drift_0_undefined");
     });
 
     test.each([
@@ -957,7 +1097,7 @@ describe("setupMeterActions", () => {
             expect(activity.logo.setDispatchBlock).not.toHaveBeenCalled();
             expect(activity.logo.setTurtleListener).toHaveBeenCalledWith(
                 0,
-                "_drift_0",
+                "_drift_0_undefined",
                 expect.any(Function)
             );
         });
@@ -1042,7 +1182,7 @@ describe("setupMeterActions", () => {
         Singer.MeterActions.setNoClock(0);
         expect(activity.logo.setTurtleListener).toHaveBeenCalledWith(
             0,
-            "_drift_0",
+            "_drift_0_undefined",
             expect.any(Function)
         );
     });
@@ -1063,5 +1203,72 @@ describe("setupMeterActions", () => {
             expect.any(Function)
         );
         expect(targetTurtle.listeners[eventName]).toEqual(expect.any(Function));
+    });
+
+    describe("nested drift clamp isolation", () => {
+        it("nested setNoClock clamps register distinct block-scoped listeners and decrement drift on listener invocation", () => {
+            activity.blocks.blockList["outer"] = {};
+            activity.blocks.blockList["inner"] = {};
+            targetTurtle.singer.drift = 0;
+
+            Singer.MeterActions.setNoClock(0, "outer");
+            expect(targetTurtle.singer.drift).toBe(1);
+            expect(activity.logo.setDispatchBlock).toHaveBeenCalledWith(
+                "outer",
+                0,
+                "_drift_0_outer"
+            );
+            expect(activity.logo.setTurtleListener).toHaveBeenCalledWith(
+                0,
+                "_drift_0_outer",
+                expect.any(Function)
+            );
+
+            Singer.MeterActions.setNoClock(0, "inner");
+            expect(targetTurtle.singer.drift).toBe(2);
+            expect(activity.logo.setDispatchBlock).toHaveBeenCalledWith(
+                "inner",
+                0,
+                "_drift_0_inner"
+            );
+            expect(activity.logo.setTurtleListener).toHaveBeenCalledWith(
+                0,
+                "_drift_0_inner",
+                expect.any(Function)
+            );
+
+            const calls = activity.logo.setTurtleListener.mock.calls;
+            const outerListener = calls.find(c => c[1] === "_drift_0_outer")[2];
+            const innerListener = calls.find(c => c[1] === "_drift_0_inner")[2];
+
+            innerListener();
+            expect(targetTurtle.singer.drift).toBe(1);
+
+            outerListener();
+            expect(targetTurtle.singer.drift).toBe(0);
+        });
+
+        it("nested setNoClock clamps preserve both listeners in turtle listeners dictionary", () => {
+            targetTurtle.listeners = {};
+            activity.logo.setTurtleListener = jest.fn((tur, name, fn) => {
+                targetTurtle.listeners[name] = fn;
+            });
+            activity.blocks.blockList["clamp1"] = {};
+            activity.blocks.blockList["clamp2"] = {};
+            targetTurtle.singer.drift = 0;
+
+            Singer.MeterActions.setNoClock(0, "clamp1");
+            Singer.MeterActions.setNoClock(0, "clamp2");
+
+            expect(typeof targetTurtle.listeners["_drift_0_clamp1"]).toBe("function");
+            expect(typeof targetTurtle.listeners["_drift_0_clamp2"]).toBe("function");
+            expect(targetTurtle.singer.drift).toBe(2);
+
+            targetTurtle.listeners["_drift_0_clamp2"]();
+            expect(targetTurtle.singer.drift).toBe(1);
+
+            targetTurtle.listeners["_drift_0_clamp1"]();
+            expect(targetTurtle.singer.drift).toBe(0);
+        });
     });
 });

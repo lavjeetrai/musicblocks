@@ -20,9 +20,9 @@
  */
 
 /*
-   global _, NOINPUTERRORMSG, Singer, MUSICALMODES, MusicBlocks, Mouse, getNote,
+   global _, NOINPUTERRORMSG, NANERRORMSG, Singer, MUSICALMODES, MusicBlocks, Mouse, getNote,
    getModeLength, isCustomTemperament, TEMPERAMENT, getCurrentEDO, EDOBOUNDEXCEEDED,
-   pitchToNumber
+   pitchToNumber, isUnsafeObjectKey
 */
 
 /*
@@ -39,6 +39,8 @@
         Singer
     js/js-export/export.js
         MusicBlocks, Mouse
+    js/utils/utils-logic.js
+        isUnsafeObjectKey
  */
 
 /* exported setupIntervalsActions*/
@@ -46,11 +48,11 @@
 /**
  * Bounds (in scalar steps) on the value accepted by setScalarInterval().
  * GetNotesForInterval() derives an octave count as `Math.floor(intervals[0] / 7)`,
- * which GetIntervalNumber() then walks with a `while (octave > 0)` loop that runs
- * once per octave. These line up with the existing octave range convention used
- * elsewhere for pitch (see PitchBlocks.js's "Octave must be an integer in [0, 9]"):
- * 69 is the largest value for which Math.floor(69 / 7) is still 9, and -63 is the
- * smallest (Math.floor rounds toward -Infinity, so -64 already overshoots to -10).
+ * which GetIntervalNumber() then turns into whole octaves of steps. These line up
+ * with the existing octave range convention used elsewhere for pitch (see
+ * PitchBlocks.js's "Octave must be an integer in [0, 9]"): 69 is the largest
+ * value for which Math.floor(69 / 7) is still 9, and -63 is the smallest
+ * (Math.floor rounds toward -Infinity, so -64 already overshoots to -10).
  * Anything outside this range corresponds to an octave shift no Pitch block could
  * represent, rather than an arbitrary cap.
  */
@@ -112,37 +114,123 @@ function setupIntervalsActions(activity) {
         static GetIntervalNumber(turtle) {
             const tur = activity.turtles.ithTurtle(turtle);
             const temperament = activity.logo.synth.inTemperament;
-            let { firstNote, secondNote, octave } = GetNotesForInterval(tur, temperament);
+            const { firstNote, secondNote, octave } = GetNotesForInterval(tur, temperament);
             const keySig = tur.singer.keySignature;
             const firstStep = pitchToNumber(firstNote, 0, keySig, temperament);
             const secondStep = pitchToNumber(secondNote, 0, keySig, temperament);
-            let totalIntervals = Math.abs(firstStep - secondStep);
 
             // Use dynamic temperament length for custom tunings
             const temperamentLength = this.getTemperamentLength();
 
-            // Handle octave boundary wrap-around for enharmonic equivalents
-            // For cases like B (12) to B#/Cb (0), the raw difference is 12 but should be 1
-            // Calculate forward distance across octave boundary using modular arithmetic
-            if (totalIntervals !== 0) {
-                const forwardDiff =
-                    (secondStep - firstStep + temperamentLength) % temperamentLength;
-                // When notes are at octave boundary (forwardDiff === 0), use 1 semitone
-                // Otherwise use the shorter of raw difference or forward distance
-                totalIntervals = forwardDiff === 0 ? 1 : Math.min(totalIntervals, forwardDiff);
+            // Octave numbers change at C, so the second note sits in a later
+            // (or earlier) octave whenever the letter steps cross a C.
+            const letterSteps = this.getLetterSteps(firstNote, secondNote, octave);
+            const octaveShift =
+                letterSteps === null
+                    ? octave
+                    : Math.floor((this.getLetterIndex(firstNote) + letterSteps) / NOTENAMES.length);
+
+            return Math.abs(secondStep - firstStep + octaveShift * temperamentLength);
+        }
+
+        /**
+         * @static
+         * @param {String} note - Note name, e.g. "A" or "c#".
+         * @returns {Number} Index of the note's letter in NOTENAMES, or -1.
+         */
+        static getLetterIndex(note) {
+            return NOTENAMES.indexOf(String(note).charAt(0).toUpperCase());
+        }
+
+        /**
+         * Letter steps from the first note to the second, e.g. 2 for A up to C
+         * and -4 for G down to C. `octave` follows the scalar-interval convention
+         * of GetNotesForInterval (0 is up by less than an octave, -1 is down by
+         * up to an octave).
+         *
+         * @static
+         * @param {String} firstNote
+         * @param {String} secondNote
+         * @param {Number} octave
+         * @returns {Number|null} Null if either name does not start with a letter.
+         */
+        static getLetterSteps(firstNote, secondNote, octave) {
+            const length = NOTENAMES.length;
+            const index1 = this.getLetterIndex(firstNote);
+            const index2 = this.getLetterIndex(secondNote);
+            if (index1 === -1 || index2 === -1) {
+                return null;
             }
+            return length * octave + ((((index2 - index1) % length) + length) % length);
+        }
 
-            if (octave < 0 && totalIntervals !== 0 && totalIntervals !== temperamentLength)
-                totalIntervals = temperamentLength - totalIntervals;
-
-            if (octave < -1 || totalIntervals === 0) octave = Math.abs(octave);
-
-            while (octave > 0) {
-                totalIntervals += temperamentLength;
-                octave--;
+        /**
+         * Resolves a note with any number of accidentals (including repeated
+         * accidentals such as C### or G### generated in high EDOs like 53-EDO)
+         * to a standard 12-EDO semitone pitch relative to "C major" equal temperament.
+         *
+         * @static
+         * @param {string} note
+         * @returns {number|null} Pitch step in standard semitones, or null if invalid.
+         */
+        static noteToStandardSemitones(note) {
+            if (typeof note !== "string" || !note.length) {
+                return null;
             }
+            const letter = note.charAt(0).toUpperCase();
+            if (NOTENAMES.indexOf(letter) === -1) {
+                return null;
+            }
+            const baseStep = pitchToNumber(letter, 0, "C major", "equal");
+            if (typeof baseStep !== "number" || isNaN(baseStep)) {
+                return null;
+            }
+            let accidentalShift = 0;
+            for (const char of note.slice(1)) {
+                if (char === "#" || char === "♯") {
+                    accidentalShift += 1;
+                } else if (char === "b" || char === "♭") {
+                    accidentalShift -= 1;
+                } else if (char === "x" || char === "*" || char === "𝄪") {
+                    accidentalShift += 2;
+                } else if (char === "𝄫") {
+                    accidentalShift -= 2;
+                }
+            }
+            return baseStep + accidentalShift;
+        }
 
-            return totalIntervals;
+        /**
+         * Calculates the standard 12-EDO semitone distance between two notes,
+         * used to identify the diatonic interval name in SEMITONETOINTERVALMAP
+         * regardless of the current tuning temperament.
+         *
+         * @static
+         * @param {string} firstNote
+         * @param {string} secondNote
+         * @param {number} octave
+         * @returns {number} Distance in standard semitones.
+         */
+        static GetIntervalSemitones(firstNote, secondNote, octave) {
+            const letterSteps = this.getLetterSteps(firstNote, secondNote, octave);
+            if (letterSteps === null) {
+                return 0;
+            }
+            const firstStep = this.noteToStandardSemitones(firstNote);
+            const secondStep = this.noteToStandardSemitones(secondNote);
+            if (
+                typeof firstStep !== "number" ||
+                typeof secondStep !== "number" ||
+                isNaN(firstStep) ||
+                isNaN(secondStep)
+            ) {
+                return 0;
+            }
+            const octaveShift = Math.floor(
+                (this.getLetterIndex(firstNote) + letterSteps) / NOTENAMES.length
+            );
+
+            return Math.abs(secondStep - firstStep + octaveShift * 12);
         }
 
         /**
@@ -150,21 +238,18 @@ function setupIntervalsActions(activity) {
          * @param {number} turtle
          * @returns {String}
          */
-
         static GetCurrentInterval(turtle) {
             const tur = activity.turtles.ithTurtle(turtle);
             const temperament = activity.logo.synth.inTemperament;
             const { firstNote, secondNote, octave } = GetNotesForInterval(tur, temperament);
 
-            const index1 = NOTENAMES.indexOf(firstNote.substring(0, 1));
-            const index2 = NOTENAMES.indexOf(secondNote.substring(0, 1));
             let lastWord = "";
-            let letterGap = Math.abs(index2 - index1);
+            const letterGap =
+                Math.abs(this.getLetterSteps(firstNote, secondNote, octave) ?? 0) %
+                NOTENAMES.length;
 
             // Use dynamic temperament length for custom tunings
             const temperamentLength = this.getTemperamentLength();
-
-            if (index1 > index2 && octave !== 0) letterGap = NOTENAMES.length - letterGap;
 
             let totalIntervals = this.GetIntervalNumber(turtle);
 
@@ -194,27 +279,40 @@ function setupIntervalsActions(activity) {
                 }
             }
 
-            // +9 is the original 12-EDO offset: intervals beyond
-            // temperamentLength + 9 get an explicit "plus N octave(s)"
-            // suffix. Same offset scales proportionally for all EDOs.
-            if (totalIntervals > temperamentLength + 9) {
-                if (octave >= 1) {
-                    lastWord = `, ${_("plus")} ${os} ${plural}`;
+            let semitones = this.GetIntervalSemitones(firstNote, secondNote, octave);
+
+            let octavesRemoved = 0;
+            let stepOctavesRemoved = 0;
+            if (semitones > 21) {
+                while (semitones > 12) {
+                    semitones -= 12;
+                    octavesRemoved += 1;
                 }
-                while (totalIntervals > temperamentLength) totalIntervals -= temperamentLength;
+                while (totalIntervals >= temperamentLength) {
+                    totalIntervals -= temperamentLength;
+                    stepOctavesRemoved += 1;
+                }
+            }
+
+            const mapEntry = SEMITONETOINTERVALMAP[semitones];
+            const hasMappedName = Boolean(mapEntry && mapEntry[letterGap] !== undefined);
+            const intervalName = hasMappedName
+                ? mapEntry[letterGap]
+                : `${totalIntervals} ${_("steps")}`;
+            const activeOctavesRemoved = hasMappedName ? octavesRemoved : stepOctavesRemoved;
+
+            // Count only the octaves taken off above: smaller intervals already
+            // have a compound name (e.g. tenth), and so does "diminished octave".
+            if (activeOctavesRemoved > 0) {
+                const count = numberToStringMap[activeOctavesRemoved - 1] || activeOctavesRemoved;
+                const unit = activeOctavesRemoved > 1 ? _("octaves") : _("octave");
+                lastWord = octave < 0 ? `,  ${count} ${unit}` : `, ${_("plus")} ${count} ${unit}`;
             }
 
             if (octave < 0) {
-                letterGap = letterGap !== 0 ? NOTENAMES.length - letterGap : letterGap;
-                if (octave < -1) lastWord = `,  ${os} ${plural}`;
                 lastWord += ` ${_("below")}`;
             }
 
-            const mapEntry = SEMITONETOINTERVALMAP[totalIntervals];
-            const intervalName =
-                mapEntry && mapEntry[letterGap] !== undefined
-                    ? mapEntry[letterGap]
-                    : `${totalIntervals} ${_("steps")}`;
             const interval =
                 totalIntervals % temperamentLength === 0 && letterGap === 0
                     ? intervalName
@@ -315,8 +413,6 @@ function setupIntervalsActions(activity) {
         static defineMode(name, turtle, blk) {
             const tur = activity.turtles.ithTurtle(turtle);
 
-            tur.singer.inDefineMode = true;
-            tur.singer.defineMode = [];
             let modeName;
             if (name === null) {
                 activity.errorMsg(NOINPUTERRORMSG, blk);
@@ -324,6 +420,21 @@ function setupIntervalsActions(activity) {
             } else {
                 modeName = name.toLowerCase();
             }
+
+            // Assigning an unsafe name would re-point MUSICALMODES'
+            // prototype instead of registering a mode, and the step
+            // values would then leak into every mode-name lookup as
+            // phantom modes. Reject it, as the mode widget save already
+            // does. This must run before inDefineMode is set: while
+            // that flag is set, played pitch numbers are swallowed into
+            // defineMode instead of sounding.
+            if (isUnsafeObjectKey(modeName)) {
+                activity.errorMsg(_("Invalid mode name."), blk);
+                return;
+            }
+
+            tur.singer.inDefineMode = true;
+            tur.singer.defineMode = [];
 
             const listenerName = "_definemode_" + turtle + "_" + blk;
             if (blk !== undefined && blk in activity.blocks.blockList) {
@@ -428,7 +539,7 @@ function setupIntervalsActions(activity) {
             const i = arg > 0 ? Math.floor(arg) : Math.ceil(arg);
             tur.singer.intervals.push(i);
 
-            const listenerName = "_interval_" + turtle;
+            const listenerName = "_interval_" + turtle + "_" + blk;
             if (blk !== undefined && blk in activity.blocks.blockList) {
                 activity.logo.setDispatchBlock(blk, turtle, listenerName);
             } else if (typeof MusicBlocks !== "undefined" && MusicBlocks.isRun) {
@@ -462,7 +573,7 @@ function setupIntervalsActions(activity) {
 
             tur.singer.chordIntervals.push(arg);
 
-            const listenerName = "_chord_interval_" + turtle;
+            const listenerName = "_chord_interval_" + turtle + "_" + blk;
             if (blk !== undefined && blk in activity.blocks.blockList) {
                 activity.logo.setDispatchBlock(blk, turtle, listenerName);
             } else if (typeof MusicBlocks !== "undefined" && MusicBlocks.isRun) {
@@ -490,6 +601,15 @@ function setupIntervalsActions(activity) {
             if (arg === null || typeof arg !== "number") {
                 activity.errorMsg(NOINPUTERRORMSG, blk);
                 arg = 1;
+            } else if (!Number.isFinite(arg)) {
+                // A non-finite interval is stored as-is and poisons the
+                // next note: getNote() returns an undefined note for an
+                // infinite transposition, and addPitch() then throws an
+                // uncaught TypeError on it, killing the run. Reject it
+                // here instead, reusing the existing not-a-number error
+                // so no new translatable string is introduced.
+                activity.errorMsg(NANERRORMSG, blk);
+                return;
             }
 
             const tur = activity.turtles.ithTurtle(turtle);
@@ -499,7 +619,7 @@ function setupIntervalsActions(activity) {
                 tur.singer.semitoneIntervals.push([i, tur.singer.noteDirection]);
                 tur.singer.noteDirection = 0;
 
-                const listenerName = "_semitone_interval_" + turtle;
+                const listenerName = "_semitone_interval_" + turtle + "_" + blk;
                 if (blk !== undefined && blk in activity.blocks.blockList) {
                     activity.logo.setDispatchBlock(blk, turtle, listenerName);
                 } else if (typeof MusicBlocks !== "undefined" && MusicBlocks.isRun) {
@@ -532,7 +652,7 @@ function setupIntervalsActions(activity) {
 
             const tur = activity.turtles.ithTurtle(turtle);
             tur.singer.ratioIntervals.push(arg);
-            const listenerName = "_ratio_interval_" + turtle;
+            const listenerName = "_ratio_interval_" + turtle + "_" + blk;
             if (blk !== undefined && blk in activity.blocks.blockList) {
                 activity.logo.setDispatchBlock(blk, turtle, listenerName);
             } else if (typeof MusicBlocks !== "undefined" && MusicBlocks.isRun) {
