@@ -424,7 +424,12 @@ class SaveInterface {
         let filename = null;
         //const self = this;
         const finishDownload = name => {
-            if (name === null) {
+            const dotExtension = extension ? "." + extension.toLowerCase() : "";
+            const trimmedName = typeof name === "string" ? name.trim() : "";
+            const isDotOnly = /^\.+$/.test(trimmedName);
+            const hasOnlyExtension =
+                dotExtension !== "" && trimmedName.toLowerCase() === dotExtension;
+            if (trimmedName === "" || isDotOnly || hasOnlyExtension) {
                 console.debug("save cancelled");
                 // downloadURL() won't run to free a Blob URL, so free it here.
                 if (typeof URL.revokeObjectURL === "function") {
@@ -432,6 +437,7 @@ class SaveInterface {
                 }
                 return;
             }
+            name = trimmedName;
 
             if (fileExt(name) !== extension) {
                 name += "." + extension;
@@ -453,11 +459,13 @@ class SaveInterface {
 
         if (defaultfilename === undefined || defaultfilename === null) {
             const planet = this.getPlanetInterface();
-            defaultfilename =
-                planet &&
-                typeof planet.getCurrentProjectName === "function" &&
-                planet.getCurrentProjectName().length > 0
+            const currentProjectName =
+                planet && typeof planet.getCurrentProjectName === "function"
                     ? planet.getCurrentProjectName()
+                    : "";
+            defaultfilename =
+                typeof currentProjectName === "string" && currentProjectName.trim().length > 0
+                    ? currentProjectName.trim()
                     : STR_MY_PROJECT;
 
             if (fileExt(defaultfilename) !== extension) {
@@ -479,10 +487,13 @@ class SaveInterface {
                 filename = prompt(_("Filename:"), defaultfilename);
             }
         } else {
-            if (fileExt(defaultfilename) !== extension) {
-                defaultfilename += "." + extension;
-            }
-            filename = defaultfilename;
+            const normalizedDefault =
+                typeof defaultfilename === "string"
+                    ? defaultfilename
+                    : typeof defaultfilename === "number" && Number.isFinite(defaultfilename)
+                      ? String(defaultfilename)
+                      : "";
+            filename = normalizedDefault.trim();
         }
 
         console.debug("saving to " + filename);
@@ -588,7 +599,7 @@ class SaveInterface {
      * Save HTML representation of an activity without prompting the user.
      *
      * This method generates and downloads the HTML representation of the provided activity without
-     * prompting the user. It uses a setTimeout to delay the execution by 500 milliseconds.
+     * prompting the user.
      *
      * @param {SaveInterface} activity - The activity object to save.
      * @returns {void}
@@ -597,18 +608,16 @@ class SaveInterface {
      * @instance
      */
     saveHTMLNoPrompt(activity) {
-        setTimeout(() => {
-            const blob = new Blob([activity.save.prepareHTML()], {
-                type: "text/html;charset=utf-8"
-            });
-            const url = URL.createObjectURL(blob);
-            const planet = this.getPlanetInterface(activity);
-            if (planet && typeof planet.getCurrentProjectName === "function") {
-                activity.save.downloadURL(planet.getCurrentProjectName() + ".html", url);
-            } else {
-                activity.save.downloadURL(STR_MY_PROJECT.replace(" ", "_") + ".html", url);
-            }
-        }, 500);
+        const blob = new Blob([activity.save.prepareHTML()], {
+            type: "text/html;charset=utf-8"
+        });
+        const url = URL.createObjectURL(blob);
+        const planet = this.getPlanetInterface(activity);
+        if (planet && typeof planet.getCurrentProjectName === "function") {
+            activity.save.downloadURL(planet.getCurrentProjectName() + ".html", url);
+        } else {
+            activity.save.downloadURL(STR_MY_PROJECT.replace(" ", "_") + ".html", url);
+        }
     }
 
     /**
@@ -962,8 +971,8 @@ class SaveInterface {
             activity.canvas,
             activity.logo,
             activity.turtles,
-            activity.canvas.width,
-            activity.canvas.height,
+            activity.canvas.width / activity.turtleBlocksScale,
+            activity.canvas.height / activity.turtleBlocksScale,
             1.0
         );
         // Use a Blob, not a data URL: there the first "#" (a colour like
